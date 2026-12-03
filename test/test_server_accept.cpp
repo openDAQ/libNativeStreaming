@@ -7,9 +7,11 @@
 #include <boost/asio/post.hpp>
 #include <boost/asio/write.hpp>
 #include <array>
+#include <chrono>
 #include <future>
 #include <ostream>
 #include <string>
+#include <thread>
 
 using namespace daq::native_streaming;
 
@@ -72,6 +74,14 @@ public:
             return RawConnectionResult::DroppedByServer;
 
         return readFromServer(ioTimeout);
+    }
+
+    /// Sends the payload without waiting for the server's reaction
+    bool send(const std::string& payload)
+    {
+        boost::system::error_code writeError;
+        boost::asio::write(socket, boost::asio::buffer(payload), writeError);
+        return !connectError && !writeError;
     }
 
     /// Tries read bytes from server response
@@ -231,18 +241,35 @@ TEST_F(ServerAcceptTest, SilentClientIsDisconnected)
     ASSERT_EQ(silent.readFromServer(std::chrono::seconds(10)), RawConnectionResult::DroppedByServer);
 }
 
+/// The start of a TLS record carrying a ClientHello: content type 22, version 3.1, the record length (47), the
+/// handshake type 1, the ClientHello length (43), then the version 3.3 the client offers
+std::string clientHelloStart()
+{
+    using namespace std::string_literals;
+    return "\x16\x03\x01\x00\x2f\x01\x00\x00\x2b\x03\x03"s;
+}
+
 // A client starting a TLS handshake on a plaintext listener gets a reply instead of a reset. Its TLS layer fails
 // to read the reply, which tells the client that the port does not serve TLS
 TEST_F(ServerAcceptTest, TlsHandshakeIsAnswered)
 {
-    using namespace std::string_literals;
-    // the start of a TLS record carrying a ClientHello: content type 22, version 3.1, the record length,
-    // then the handshake type 1
-    const auto clientHelloStart = "\x16\x03\x01\x00\x2f\x01\x00\x00\x2b\x03\x03"s;
+    RawTcpConnection tlsClient(*ioContextPtrClient, serverEndpoint());
+    ASSERT_TRUE(tlsClient.isConnected());
+    ASSERT_EQ(tlsClient.exchange(clientHelloStart(), TEST_TIMEOUT), RawConnectionResult::Responded);
+    ASSERT_EQ(tlsClient.firstResponseLine, "HTTP/1.1 400 Bad Request");
+}
+
+// The server reads on until it can tell a ClientHello which arrives in parts
+TEST_F(ServerAcceptTest, TlsHandshakeInPartsIsAnswered)
+{
+    const auto clientHello = clientHelloStart();
 
     RawTcpConnection tlsClient(*ioContextPtrClient, serverEndpoint());
     ASSERT_TRUE(tlsClient.isConnected());
-    ASSERT_EQ(tlsClient.exchange(clientHelloStart, TEST_TIMEOUT), RawConnectionResult::Responded);
+    ASSERT_TRUE(tlsClient.send(clientHello.substr(0, 1)));
+    // gives the server the time to read the first byte on its own
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    ASSERT_EQ(tlsClient.exchange(clientHello.substr(1), TEST_TIMEOUT), RawConnectionResult::Responded);
     ASSERT_EQ(tlsClient.firstResponseLine, "HTTP/1.1 400 Bad Request");
 }
 

@@ -1,6 +1,7 @@
 #include <native_streaming/server.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ip/v6_only.hpp>
+#include <boost/beast/core/detect_ssl.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http/parser.hpp>
 #include <boost/beast/http/write.hpp>
@@ -36,18 +37,6 @@ constexpr auto rejectionReplyTimeout = std::chrono::seconds(5);
 static constexpr const char* SERVER_IDENTITY = BOOST_BEAST_VERSION_STRING " openDAQ-streaming-server";
 
 using Reply = boost::beast::http::response<boost::beast::http::string_body>;
-
-/// @brief whether the bytes start like the first record a TLS client sends: content type 22 (handshake),
-/// then major version 3, which every SSL and TLS version has
-bool startsWithTlsHandshake(const boost::beast::flat_buffer& buffer)
-{
-    const auto data = buffer.data();
-    if (data.size() < 2)
-        return false;
-
-    const auto* bytes = static_cast<const unsigned char*>(data.data());
-    return bytes[0] == 0x16 && bytes[1] == 0x03;
-}
 
 /// @brief the reply to a TLS handshake on a plaintext listener. The client cannot read it as HTTP: its TLS
 /// layer fails on the first bytes already, which tells it that the server does not speak TLS on this port
@@ -311,10 +300,40 @@ void Server::onAcceptTcpConnection(const std::shared_ptr<Listener>& listener,
 
     auto wsStream = std::make_shared<WebsocketStream>(std::move(socket));
     applyStreamLimits(*wsStream);
-    // Bound the pre-upgrade read so a client that connects but never sends a request
-    // cannot park the socket (and its buffers) indefinitely.
+    // Bound the TLS detection and the pre-upgrade read so a client that connects but never sends
+    // a request cannot park the socket (and its buffers) indefinitely.
     boost::beast::get_lowest_layer(*wsStream).expires_after(acceptRequestTimeout);
-    startReadAcceptRequest(std::make_shared<AcceptOp<WebsocketStream>>(wsStream));
+    startDetectTls(std::make_shared<AcceptOp<WebsocketStream>>(wsStream));
+}
+
+void Server::startDetectTls(std::shared_ptr<AcceptOp<WebsocketStream>> acceptOp)
+{
+    boost::beast::async_detect_ssl(
+        acceptOp->wsStream->next_layer(),
+        acceptOp->buffer,
+        [this, weak_self = weak_from_this(), acceptOp](const boost::system::error_code& ec, bool isTls)
+        {
+            auto shared_self = weak_self.lock();
+            if (!shared_self)
+                return;
+
+            if (ec)
+            {
+                // a silent client, or one which closed the connection: any client can trigger this
+                NS_LOG_D("Failed to read the start of a connection {}", ec.message());
+                return;
+            }
+
+            if (isTls)
+            {
+                NS_LOG_D("A client started a TLS handshake on a plaintext listener");
+                rejectOtherTransport(acceptOp, tlsNotServedReply());
+                return;
+            }
+
+            // the bytes read so far stay in the buffer, and the connect request is read on from them
+            startReadAcceptRequest(acceptOp);
+        });
 }
 
 #if NATIVE_STREAMING_ENABLE_TLS
@@ -410,17 +429,6 @@ void Server::onReadAcceptRequest(const boost::system::error_code& ec, const std:
     if (ec)
     {
         // Any client can trigger this (malformed, oversized or silent request), so it is logged at debug level only
-        if constexpr (std::is_same_v<Stream, WebsocketStream>)
-        {
-            // the request is read as received only on a plaintext listener
-            if (startsWithTlsHandshake(acceptOp->buffer))
-            {
-                NS_LOG_D("A client started a TLS handshake on a plaintext listener");
-                rejectOtherTransport(acceptOp, tlsNotServedReply());
-                return;
-            }
-        }
-
         NS_LOG_D("Failed to read connect request headers {}", ec.message());
         return;
     }

@@ -171,6 +171,12 @@ private:
     /// @param tcpAcceptor Tcp connection acceptor
     void stopTcpAccept(boost::asio::ip::tcp::acceptor& tcpAcceptor);
 
+    /// @brief reads the start of a connection to a plaintext listener, to tell a client which starts a TLS
+    /// handshake apart from one which sends the connect request
+    /// @param acceptOp per-connection state of the accept step; the bytes read stay in its buffer, and the
+    /// connect request is read on from them
+    void startDetectTls(std::shared_ptr<AcceptOp<WebsocketStream>> acceptOp);
+
 #if NATIVE_STREAMING_ENABLE_TLS
 
     /// @brief starts the TLS handshake, which an encrypted connection performs before the connect
