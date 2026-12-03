@@ -12,7 +12,10 @@
 #include <type_traits>
 
 #if NATIVE_STREAMING_ENABLE_TLS
+#include <boost/asio/ssl/error.hpp>
 #include <boost/asio/ssl/stream_base.hpp>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 #endif
 
 BEGIN_NAMESPACE_NATIVE_STREAMING
@@ -23,13 +26,67 @@ namespace
 /// @brief how long a new connection may take to send its connect request, the TLS handshake included
 constexpr auto acceptRequestTimeout = std::chrono::seconds(5);
 
-#if NATIVE_STREAMING_ENABLE_TLS
 /// @brief how long the server waits for the client of a rejected connection to close it
 constexpr auto rejectedConnectionDrainTimeout = std::chrono::seconds(1);
-#endif
 
-/// Value of the Server header in every reply to an upgrade request, accepted (101) or rejected (401)
+/// @brief how long writing the reply to a rejected connection may take
+constexpr auto rejectionReplyTimeout = std::chrono::seconds(5);
+
+/// Value of the Server header in every reply the server sends, to an upgrade request or to a rejected connection
 static constexpr const char* SERVER_IDENTITY = BOOST_BEAST_VERSION_STRING " openDAQ-streaming-server";
+
+using Reply = boost::beast::http::response<boost::beast::http::string_body>;
+
+/// @brief whether the bytes start like the first record a TLS client sends: content type 22 (handshake),
+/// then major version 3, which every SSL and TLS version has
+bool startsWithTlsHandshake(const boost::beast::flat_buffer& buffer)
+{
+    const auto data = buffer.data();
+    if (data.size() < 2)
+        return false;
+
+    const auto* bytes = static_cast<const unsigned char*>(data.data());
+    return bytes[0] == 0x16 && bytes[1] == 0x03;
+}
+
+/// @brief the reply to a TLS handshake on a plaintext listener. The client cannot read it as HTTP: its TLS
+/// layer fails on the first bytes already, which tells it that the server does not speak TLS on this port
+std::shared_ptr<Reply> tlsNotServedReply()
+{
+    auto reply = std::make_shared<Reply>(boost::beast::http::status::bad_request, 11);
+    reply->set(boost::beast::http::field::server, SERVER_IDENTITY);
+    reply->set(boost::beast::http::field::content_type, "text/plain");
+    reply->keep_alive(false);
+    reply->body() = "This port does not accept TLS connections";
+    reply->prepare_payload();
+    return reply;
+}
+
+#if NATIVE_STREAMING_ENABLE_TLS
+
+/// @brief whether a TLS handshake failed because the client sent a plain HTTP request instead. OpenSSL
+/// sends no alert in this case, so without a reply the client sees only the connection closed
+bool isPlainHttpRequest(const boost::system::error_code& ec)
+{
+    return ec.category() == boost::asio::error::get_ssl_category() &&
+           ERR_GET_REASON(static_cast<unsigned long>(ec.value())) == SSL_R_HTTP_REQUEST;
+}
+
+/// @brief the reply to a plain HTTP request on a TLS listener: 426 asks the client to switch to TLS
+/// (RFC 9110, section 15.5.22; RFC 2817, section 4.2)
+std::shared_ptr<Reply> tlsRequiredReply()
+{
+    auto reply = std::make_shared<Reply>(boost::beast::http::status::upgrade_required, 11);
+    reply->set(boost::beast::http::field::server, SERVER_IDENTITY);
+    reply->set(boost::beast::http::field::upgrade, "TLS/1.2, HTTP/1.1");
+    reply->set(boost::beast::http::field::connection, "Upgrade, close");
+    reply->set(boost::beast::http::field::content_type, "text/plain");
+    reply->body() = "This port accepts TLS connections only";
+    reply->prepare_payload();
+    return reply;
+}
+
+#endif
 
 }
 
@@ -276,7 +333,10 @@ void Server::startTlsHandshake(std::shared_ptr<AcceptOp<Stream>> acceptOp)
             if (ec)
             {
                 NS_LOG_W("TLS handshake with a client failed: {}", ec.message());
-                closeRejectedConnection(acceptOp);
+                if (isPlainHttpRequest(ec))
+                    rejectOtherTransport(acceptOp, tlsRequiredReply());
+                else
+                    closeRejectedConnection(acceptOp);
                 return;
             }
 
@@ -284,14 +344,16 @@ void Server::startTlsHandshake(std::shared_ptr<AcceptOp<Stream>> acceptOp)
         });
 }
 
+#endif
+
 template <typename Stream>
 void Server::closeRejectedConnection(std::shared_ptr<AcceptOp<Stream>> acceptOp)
 {
     // the client may already have sent data the server will never read - under TLS 1.3 its web-socket
     // request follows its handshake at once. Closing the socket with unread data makes TCP reset the
-    // connection, and on Windows a reset discards what the client has not read yet, the TLS alert
-    // telling it why it was rejected included. The alert is already sent by the time the handshake
-    // fails, so only the sending side is shut down, and the socket is closed once the client closes
+    // connection, and on Windows a reset discards what the client has not read yet, the TLS alert or the
+    // reply telling it why it was rejected included. That is sent by the time this is called, so only the
+    // sending side is shut down, and the socket is closed once the client closes
     auto& tcpStream = boost::beast::get_lowest_layer(*acceptOp->wsStream);
     boost::system::error_code ec;
     tcpStream.socket().shutdown(boost::asio::ip::tcp::socket::shutdown_send, ec);
@@ -313,7 +375,17 @@ void Server::drainRejectedConnection(std::shared_ptr<AcceptOp<Stream>> acceptOp)
                          });
 }
 
-#endif
+template <typename Stream>
+void Server::rejectOtherTransport(std::shared_ptr<AcceptOp<Stream>> acceptOp, std::shared_ptr<Reply> reply)
+{
+    // written below TLS: the client which gets this reply from a TLS listener does not speak TLS
+    auto& tcpStream = boost::beast::get_lowest_layer(*acceptOp->wsStream);
+    tcpStream.expires_after(rejectionReplyTimeout);
+    boost::beast::http::async_write(tcpStream,
+                                    *reply,
+                                    [acceptOp, reply](const boost::system::error_code& /*ec*/, size_t /*size*/)
+                                    { closeRejectedConnection(acceptOp); });
+}
 
 template <typename Stream>
 void Server::startReadAcceptRequest(std::shared_ptr<AcceptOp<Stream>> acceptOp)
@@ -338,6 +410,17 @@ void Server::onReadAcceptRequest(const boost::system::error_code& ec, const std:
     if (ec)
     {
         // Any client can trigger this (malformed, oversized or silent request), so it is logged at debug level only
+        if constexpr (std::is_same_v<Stream, WebsocketStream>)
+        {
+            // the request is read as received only on a plaintext listener
+            if (startsWithTlsHandshake(acceptOp->buffer))
+            {
+                NS_LOG_D("A client started a TLS handshake on a plaintext listener");
+                rejectOtherTransport(acceptOp, tlsNotServedReply());
+                return;
+            }
+        }
+
         NS_LOG_D("Failed to read connect request headers {}", ec.message());
         return;
     }

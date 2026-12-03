@@ -231,6 +231,21 @@ TEST_F(ServerAcceptTest, SilentClientIsDisconnected)
     ASSERT_EQ(silent.readFromServer(std::chrono::seconds(10)), RawConnectionResult::DroppedByServer);
 }
 
+// A client starting a TLS handshake on a plaintext listener gets a reply instead of a reset. Its TLS layer fails
+// to read the reply, which tells the client that the port does not serve TLS
+TEST_F(ServerAcceptTest, TlsHandshakeIsAnswered)
+{
+    using namespace std::string_literals;
+    // the start of a TLS record carrying a ClientHello: content type 22, version 3.1, the record length,
+    // then the handshake type 1
+    const auto clientHelloStart = "\x16\x03\x01\x00\x2f\x01\x00\x00\x2b\x03\x03"s;
+
+    RawTcpConnection tlsClient(*ioContextPtrClient, serverEndpoint());
+    ASSERT_TRUE(tlsClient.isConnected());
+    ASSERT_EQ(tlsClient.exchange(clientHelloStart, TEST_TIMEOUT), RawConnectionResult::Responded);
+    ASSERT_EQ(tlsClient.firstResponseLine, "HTTP/1.1 400 Bad Request");
+}
+
 #if NATIVE_STREAMING_ENABLE_TLS
 
 /// The same checks for a TLS listener. The silent client opens a TCP connection and never starts the TLS handshake.
@@ -275,6 +290,18 @@ TEST_F(TlsServerAcceptTest, SilentClientIsDisconnected)
     RawTcpConnection silent(*ioContextPtrClient, serverEndpoint());
     ASSERT_TRUE(silent.isConnected());
     ASSERT_EQ(silent.readFromServer(std::chrono::seconds(10)), RawConnectionResult::DroppedByServer);
+}
+
+// A client sending a plaintext request to the TLS port is told in plain text to switch to TLS
+TEST_F(TlsServerAcceptTest, PlaintextRequestIsAnswered)
+{
+    auto server = createServer();
+
+    RawTcpConnection plaintext(*ioContextPtrClient, serverEndpoint());
+    ASSERT_TRUE(plaintext.isConnected());
+    ASSERT_EQ(plaintext.exchange("GET / HTTP/1.1\r\nHost: " + CONNECTION_HOST + "\r\n\r\n", TEST_TIMEOUT),
+              RawConnectionResult::Responded);
+    ASSERT_EQ(plaintext.firstResponseLine, "HTTP/1.1 426 Upgrade Required");
 }
 
 #endif
