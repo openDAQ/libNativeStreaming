@@ -89,3 +89,7 @@
 ## v1.0.25
  - Reply with HTTP 401 when server rejects authentication
  - Pass server's handshake reply to the client's handshake failure callback
+
+## v1.0.26
+ - Reply with HTTP 426 Upgrade Required to a plaintext client on a TLS port
+ - Reply in plain text to a TLS client on a plaintext port, which its TLS handshake reports as a TLS failure
