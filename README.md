@@ -60,8 +60,14 @@ The constructor reads the files. It throws `std::invalid_argument` if the config
 example a certificate without a key, and `boost::system::system_error` if a file is missing or malformed.
 
 `onTlsHandshakeFail` is optional. It is called when the TLS layer rejects the connection: the server was
-reached, but the two sides do not trust each other, so retrying with the same files is pointless. Without it,
-such failures are reported through `onHandshakeFail`.
+reached, but the two sides do not trust each other, or the port does not serve TLS, so retrying with the same
+settings is pointless. Without it, such failures are reported through `onHandshakeFail`.
+
+A client which connects over the other transport than the port serves gets a plain text reply, so it can tell
+the mismatch apart from other failures:
+
+- a plaintext client on a TLS port gets `426 Upgrade Required` in `onHandshakeFail`;
+- a TLS client on a plaintext port fails in `onTlsHandshakeFail`, as its TLS layer cannot read the reply.
 
 ### Modes
 

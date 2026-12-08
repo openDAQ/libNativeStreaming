@@ -16,19 +16,21 @@ protected:
 
         // the failures below are what most of these tests are about, so they are recorded rather
         // than reported, and each test states which one it expects
-        onHandshakeFailedCallback = [this](const boost::system::error_code& ec, const std::shared_ptr<const HandshakeResponse>&)
-        { recordFailure("handshake", ec); };
+        onHandshakeFailedCallback = [this](const boost::system::error_code& ec, const std::shared_ptr<const HandshakeResponse>& response)
+        { recordFailure("handshake", ec, response ? response->result_int() : 0); };
         onTlsHandshakeFailedCallback = [this](const boost::system::error_code& ec) { recordFailure("tls", ec); };
         onConnectFailedCallback = [this](const boost::system::error_code& ec) { recordFailure("connect", ec); };
     }
 
-    void recordFailure(const std::string& kind, const boost::system::error_code& ec)
+    /// @param httpStatus the status of the server's reply to the upgrade request, 0 without a reply
+    void recordFailure(const std::string& kind, const boost::system::error_code& ec, unsigned httpStatus = 0)
     {
         std::lock_guard<std::mutex> lock(failureSync);
         if (failureKind.empty())
         {
             failureKind = kind;
             failureMessage = ec.message();
+            failureHttpStatus = httpStatus;
             failurePromise.set_value();
         }
     }
@@ -51,6 +53,7 @@ protected:
     std::mutex failureSync;
     std::string failureKind;
     std::string failureMessage;
+    unsigned failureHttpStatus = 0;
     std::promise<void> failurePromise;
     std::future<void> failureFuture = failurePromise.get_future();
 };
@@ -116,7 +119,9 @@ TEST_F(TlsConnectionTest, PlaintextClientRejectedOnTlsPort)
     auto client = createClient();
     client->connect();
 
-    ASSERT_NE(awaitFailureKind(), "(no failure reported)");
+    // the server replies 426 Upgrade Required, which tells the client that the port serves TLS only
+    ASSERT_EQ(awaitFailureKind(), "handshake") << failureDescription();
+    ASSERT_EQ(failureHttpStatus, 426u);
     ASSERT_EQ(clientConnectedFuture.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout);
 }
 
@@ -129,7 +134,8 @@ TEST_F(TlsConnectionTest, TlsClientRejectedOnPlaintextPort)
     auto client = createClient();
     client->connect();
 
-    ASSERT_NE(awaitFailureKind(), "(no failure reported)");
+    // the server replies in plain text, which the TLS layer of the client fails to read
+    ASSERT_EQ(awaitFailureKind(), "tls") << failureDescription();
     ASSERT_EQ(clientConnectedFuture.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout);
 }
 

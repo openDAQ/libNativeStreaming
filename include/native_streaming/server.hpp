@@ -171,6 +171,12 @@ private:
     /// @param tcpAcceptor Tcp connection acceptor
     void stopTcpAccept(boost::asio::ip::tcp::acceptor& tcpAcceptor);
 
+    /// @brief reads the start of a connection to a plaintext listener, to tell a client which starts a TLS
+    /// handshake apart from one which sends the connect request
+    /// @param acceptOp per-connection state of the accept step; the bytes read stay in its buffer, and the
+    /// connect request is read on from them
+    void startDetectTls(std::shared_ptr<AcceptOp<WebsocketStream>> acceptOp);
+
 #if NATIVE_STREAMING_ENABLE_TLS
 
     /// @brief starts the TLS handshake, which an encrypted connection performs before the connect
@@ -178,6 +184,8 @@ private:
     /// @param acceptOp per-connection state of the accept step
     template <typename Stream>
     void startTlsHandshake(std::shared_ptr<AcceptOp<Stream>> acceptOp);
+
+#endif
 
     /// @brief closes a connection the server rejected without resetting it: shuts down the sending
     /// side, then reads and discards what the client sends until it closes or a timeout expires
@@ -190,7 +198,14 @@ private:
     template <typename Stream>
     static void drainRejectedConnection(std::shared_ptr<AcceptOp<Stream>> acceptOp);
 
-#endif
+    /// @brief replies in plain text to a client which connected over the other transport than the
+    /// listener serves, TLS to a plaintext listener or the other way round, then closes the connection
+    /// without resetting it, so the client reads the reply
+    /// @param acceptOp per-connection state of the accept step, kept alive until the connection closes
+    /// @param reply the reply, kept alive until it is written
+    template <typename Stream>
+    static void rejectOtherTransport(std::shared_ptr<AcceptOp<Stream>> acceptOp,
+                                     std::shared_ptr<boost::beast::http::response<boost::beast::http::string_body>> reply);
 
     /// @brief starts reading the connect request headers
     /// @param acceptOp per-connection state of the accept step
